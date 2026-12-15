@@ -20,7 +20,7 @@ from pipeline import result_path
 NAN = float("nan")
 SERIES = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
 INK, MUTED, GRID = "#1f1f1e", "#6b6a64", "#e4e3de"
-KEYS = ["experiment", "variant", "workload", "cores", "width"]
+KEYS = ["experiment", "variant", "workload", "cores", "width", "sample"]
 COMPONENTS = [("core", "Core (w/o L1)"), ("l1", "L1 caches"), ("l2", "L2"), ("noc", "NoC"), ("mc", "Memory controller")]
 GROUPS = [("core", "Core"), ("cache", "Cache (L1+L2)"), ("interconnect", "Interconnect (NoC)"), ("mc", "Memory controller")]
 NESTED = {"blocks", "l1_caches", "per_core", "thermal_map_c", "floorplan_mm"}
@@ -399,7 +399,7 @@ def _write_csv(path: Path, columns: list[str], rows: list[dict]) -> None:
 
 
 def _keys(row: dict) -> dict:
-    return {key: row[key] for key in KEYS}
+    return {key: row.get(key, 0) for key in KEYS}
 
 
 def _numeric_sweep(rows: list[dict]) -> bool:
@@ -407,9 +407,9 @@ def _numeric_sweep(rows: list[dict]) -> bool:
 
 
 def _labeler(rows: list[dict]) -> Callable[[dict], str]:
-    swept = [axis for axis in ("variant", "cores", "width") if len({row[axis] for row in rows}) > 1] or ["cores"]
-    suffix = {"variant": "", "cores": "c", "width": "w"}
-    return lambda row: " ".join(f"{row[axis]}{suffix[axis]}" for axis in swept)
+    swept = [axis for axis in ("variant", "cores", "width", "sample") if len({row.get(axis, 0) for row in rows}) > 1]
+    form = {"variant": "{}", "cores": "{}c", "width": "{}w", "sample": "s{}"}
+    return lambda row: " ".join(form[axis].format(row.get(axis, 0)) for axis in swept or ["cores"])
 
 
 def _configs(rows: list[dict], label: Callable[[dict], str]) -> list[str]:
