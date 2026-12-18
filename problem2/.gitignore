@@ -1,0 +1,4 @@
+/out/*
+!/out/report.html
+!/out/results.csv
+__pycache__/

@@ -1,0 +1,45 @@
+extends: ../../problem1/configs/problem1.yaml
+
+mcpat:
+  technology_nm: 22
+  xml_template: ../problem1/assets/mcpat/xeon.xml
+
+hotspot:
+  package_config: ../problem1/assets/hotspot/hotspot.config
+  grid_size: 64
+
+variants:
+  baseline:
+    gem5_patches: []
+    o3_params: {}
+  constable_off:
+    gem5_patches: [constable.diff]
+    o3_params: {constableMode: "Off"}
+  constable:
+    gem5_patches: [constable.diff]
+    o3_params: {constableMode: Constable}
+  identity:
+    gem5_patches: [constable.diff]
+    o3_params: {constableMode: Identity}
+  lqfree:
+    gem5_patches: [constable.diff]
+    o3_params: {constableMode: LqFree}
+  plus_ungated:
+    gem5_patches: [constable-gated.diff]
+    o3_params: {constableMode: Plus}
+  plus_gated:
+    gem5_patches: [constable-gated.diff]
+    o3_params: {constableMode: Plus, constableIdentityGate: true, constableIdentityEntries: 128}
+
+experiments:
+  main:
+    variants: [baseline, constable, plus_ungated, plus_gated]
+    core_counts: [4]
+    widths: [4]
+    samples: 3
+    speedup_baseline: {variant: baseline}
+  ablation:
+    variants: [baseline, constable_off, constable, identity, lqfree, plus_ungated, plus_gated]
+    core_counts: [4]
+    widths: [4]
+    speedup_baseline: {variant: baseline}

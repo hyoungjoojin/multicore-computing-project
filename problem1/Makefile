@@ -4,7 +4,7 @@ export HOST_GID := $(shell id -g)
 CONFIG ?= configs/problem1.yaml
 INSTALLED := third_party/.installed
 
-.PHONY: image setup run
+.PHONY: image setup run problem2
 
 image:
 	docker compose build
@@ -17,3 +17,6 @@ $(INSTALLED): scripts/install.sh
 
 run: image $(INSTALLED)
 	docker compose run --rm simulator $(CONFIG)
+
+problem2:
+	$(MAKE) run CONFIG=../problem2/configs/problem2.yaml

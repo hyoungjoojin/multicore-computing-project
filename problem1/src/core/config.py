@@ -7,6 +7,7 @@ from typing import Any
 
 import yaml
 
+THIRD_PARTY = Path(__file__).resolve().parents[2] / "third_party"
 WORKLOADS = ("blackscholes", "canneal", "freqmine", "streamcluster")
 
 
@@ -27,13 +28,15 @@ class Run:
     workload: str
     cores: int
     width: int
+    sample: int = 0
 
     @property
     def id(self) -> str:
-        return f"{self.variant.name}/{self.workload}/c{self.cores}_w{self.width}"
+        suffix = f"_s{self.sample}" if self.sample else ""
+        return f"{self.variant.name}/{self.workload}/c{self.cores}_w{self.width}{suffix}"
 
     def axes(self) -> dict[str, Any]:
-        return {"variant": self.variant.name, "cores": self.cores, "width": self.width}
+        return {"variant": self.variant.name, "cores": self.cores, "width": self.width, "sample": self.sample}
 
 
 @dataclass(frozen=True)
@@ -62,7 +65,7 @@ class Config:
 
     @property
     def third_party(self) -> Path:
-        return self.root / "third_party"
+        return THIRD_PARTY
 
     @property
     def out(self) -> Path:
@@ -88,8 +91,10 @@ def load(path: Path) -> Config:
     experiments = []
     for name, exp in raw["experiments"].items():
         runs = tuple(
-            Run(_find(variants, v, name), workload, cores, width)
-            for v, workload, cores, width in itertools.product(exp["variants"], WORKLOADS, exp["core_counts"], exp["widths"])
+            Run(_find(variants, v, name), workload, cores, width, sample)
+            for v, workload, cores, width, sample in itertools.product(
+                exp["variants"], WORKLOADS, exp["core_counts"], exp["widths"], range(exp.get("samples", 1))
+            )
         )
         experiments.append(Experiment(name, runs, exp.get("speedup_baseline", {})))
     return Config(

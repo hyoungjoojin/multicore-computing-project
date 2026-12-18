@@ -1,0 +1,1034 @@
+diff --git a/src/cpu/o3/BaseO3CPU.py b/src/cpu/o3/BaseO3CPU.py
+index 3c477c1..a421927 100644
+--- a/src/cpu/o3/BaseO3CPU.py
++++ b/src/cpu/o3/BaseO3CPU.py
+@@ -53,6 +53,10 @@ from m5.proxy import *
+ from m5.SimObject import *
+ 
+ 
++class ConstableMode(ScopedEnum):
++    vals = ["Off", "Constable", "Identity", "LqFree", "Plus"]
++
++
+ class BaseO3CPU(BaseCPU):
+     type = "BaseO3CPU"
+     cxx_class = "gem5::o3::CPU"
+@@ -78,6 +82,18 @@ class BaseO3CPU(BaseCPU):
+     cacheLoadPorts = Param.Unsigned(200, "Cache Ports. Constrains loads only.")
+ 
+     # Backward pipeline delays
++    constableMode = Param.ConstableMode("Off", "Stable load elimination")
++    constableThreshold = Param.Unsigned(
++        8, "Same-address same-value instances before a load is armed"
++    )
++    constableEntries = Param.Unsigned(512, "Stable load detector entries")
++    constableIdentityEntries = Param.Unsigned(
++        1024, "Pure micro-ops tracked for the value-identity rule"
++    )
++    constableFilterLines = Param.Unsigned(
++        8, "Lines in the LQ-free eliminated load filter"
++    )
++
+     fetchToBacDelay = Param.Cycles(1, "Fetch to Branch address calc. delay")
+     decodeToFetchDelay = Param.Cycles(1, "Decode to fetch delay")
+     renameToFetchDelay = Param.Cycles(1, "Rename to fetch delay")
+diff --git a/src/cpu/o3/SConscript b/src/cpu/o3/SConscript
+index 53a022b..7371f81 100755
+--- a/src/cpu/o3/SConscript
++++ b/src/cpu/o3/SConscript
+@@ -45,13 +45,15 @@ Import('*')
+ if env['CONF']['BUILD_ISA']:
+     SimObject('FUPool.py', sim_objects=['FUPool'])
+     SimObject('FuncUnitConfig.py', sim_objects=[])
+-    SimObject('BaseO3CPU.py', sim_objects=['BaseO3CPU'])
++    SimObject('BaseO3CPU.py', sim_objects=['BaseO3CPU'],
++        enums=['ConstableMode'])
+     SimObject('IQUnit.py', sim_objects=['IQUnit'])
+     SimObject('SMT.py',
+         enums=['SMTFetchPolicy', 'SMTQueuePolicy', 'CommitPolicy'])
+ 
+     Source('bac.cc')
+     Source('commit.cc')
++    Source('constable.cc')
+     Source('cpu.cc')
+     Source('decode.cc')
+     Source('dyn_inst.cc')
+diff --git a/src/cpu/o3/commit.cc b/src/cpu/o3/commit.cc
+index 405ea09..3d57399 100644
+--- a/src/cpu/o3/commit.cc
++++ b/src/cpu/o3/commit.cc
+@@ -1157,6 +1157,14 @@ Commit::commitHead(const DynInstPtr &head_inst, unsigned inst_num)
+         return false;
+     }
+ 
++    if (cpu->constable && head_inst->isLoad() &&
++        !head_inst->constableChecked) {
++        head_inst->constableChecked = true;
++        if (head_inst->getFault() == NoFault &&
++            !cpu->constable->commit(head_inst))
++            head_inst->fault = std::make_shared<ReExec>();
++    }
++
+     // Check if the instruction caused a fault.  If so, trap.
+     Fault inst_fault = head_inst->getFault();
+ 
+diff --git a/src/cpu/o3/constable.cc b/src/cpu/o3/constable.cc
+new file mode 100644
+index 0000000..857e680
+--- /dev/null
++++ b/src/cpu/o3/constable.cc
+@@ -0,0 +1,513 @@
++#include "cpu/o3/constable.hh"
++
++#include <algorithm>
++#include <cstring>
++#include <string>
++#include <unordered_set>
++
++#include "cpu/o3/cpu.hh"
++#include "cpu/o3/dyn_inst.hh"
++#include "cpu/o3/rename_map.hh"
++#include "mem/request.hh"
++#include "params/BaseO3CPU.hh"
++#include "sim/faults.hh"
++#include "sim/system.hh"
++
++namespace gem5
++{
++
++namespace o3
++{
++
++template <class T>
++T *
++Constable::Lru<T>::find(uint64_t key)
++{
++    auto it = index.find(key);
++    if (it == index.end())
++        return nullptr;
++    order.splice(order.begin(), order, it->second);
++    return &*it->second;
++}
++
++template <class T>
++T &
++Constable::Lru<T>::insert(uint64_t key)
++{
++    if (T *found = find(key))
++        return *found;
++    if (order.size() >= capacity) {
++        index.erase(order.back().key);
++        order.pop_back();
++    }
++    order.emplace_front();
++    order.front().key = key;
++    index[key] = order.begin();
++    return order.front();
++}
++
++Constable::Constable(CPU *_cpu, const BaseO3CPUParams &params)
++    : statistics::Group(_cpu, "constable"),
++      cpu(_cpu),
++      mode(params.constableMode),
++      threshold(params.constableThreshold),
++      filterCapacity(params.constableFilterLines),
++      sld{params.constableEntries, {}, {}},
++      producers{params.constableIdentityEntries, {}, {}},
++      stats(this)
++{
++}
++
++bool
++Constable::identityRule() const
++{
++    return mode == ConstableMode::Identity || mode == ConstableMode::Plus;
++}
++
++bool
++Constable::lqFree() const
++{
++    return mode == ConstableMode::LqFree || mode == ConstableMode::Plus;
++}
++
++uint64_t
++Constable::staticKey(const DynInstPtr &inst)
++{
++    return inst->pcState().instAddr() * 0x9e3779b97f4a7c15ULL ^
++           inst->pcState().microPC();
++}
++
++uint64_t
++Constable::regKey(const RegId &reg)
++{
++    return (uint64_t(reg.classValue()) << 32) | reg.index();
++}
++
++bool
++Constable::candidateLoad(const DynInstPtr &inst) const
++{
++    if (!inst->isLoad() || inst->isStore() || inst->isAtomic() ||
++        inst->isNonSpeculative() || inst->isStoreConditional() ||
++        inst->isDataPrefetch() || inst->isInstPrefetch())
++        return false;
++    if (inst->numDestRegs() != 1 || inst->numSrcRegs() > maxSrcs)
++        return false;
++    const RegId &dest = inst->destRegIdx(0);
++    return dest.is(IntRegClass) || dest.is(FloatRegClass);
++}
++
++bool
++Constable::pureOp(const DynInstPtr &inst) const
++{
++    static const std::unordered_set<std::string> flagFree = {
++        "add", "addi", "sub", "subi", "and", "andi", "or", "ori", "xor",
++        "xori", "lea", "zext", "sext", "sll", "slli", "srl", "srli", "sra",
++        "srai", "mul1s", "mul1u", "mulel", "muleh"};
++    static const std::unordered_set<std::string> conditional = {
++        "mov", "movi", "limm", "rdip"};
++
++    if (inst->isLoad() || inst->isStore() || inst->isControl() ||
++        inst->isSerializing() || inst->isNonSpeculative())
++        return false;
++    const std::string &name = inst->staticInst->getName();
++    if (flagFree.count(name))
++        return true;
++    for (int i = 0; i < inst->numSrcRegs(); ++i)
++        if (inst->srcRegIdx(i).is(CCRegClass))
++            return false;
++    return conditional.count(name) > 0;
++}
++
++uint64_t
++Constable::identity(PhysRegIdPtr reg)
++{
++    if (reg->isAlwaysReady())
++        return 0;
++    auto [it, fresh] = physIds.try_emplace(reg->flatIndex(), 0);
++    if (fresh)
++        it->second = nextId++ << 3;
++    return it->second;
++}
++
++bool
++Constable::srcIds(const DynInstPtr &inst, unsigned &num,
++                  std::array<uint64_t, maxSrcs> &ids)
++{
++    num = inst->numSrcRegs();
++    if (num > maxSrcs)
++        return false;
++    for (unsigned i = 0; i < num; ++i)
++        ids[i] = identity(inst->renamedSrcIdx(i));
++    return true;
++}
++
++RegVal
++Constable::readReg(PhysRegIdPtr reg, ThreadID tid) const
++{
++    if (reg->isAlwaysReady() ||
++        !(reg->is(IntRegClass) || reg->is(FloatRegClass) ||
++          reg->is(CCRegClass)))
++        return 0;
++    return cpu->getReg(reg, tid);
++}
++
++bool
++Constable::unchangedByRule(const DynInstPtr &inst, const Entry &e)
++{
++    for (int i = 0; i < inst->numSrcRegs(); ++i) {
++        auto it = lastWriteSeq.find(regKey(inst->srcRegIdx(i)));
++        if (it != lastWriteSeq.end() && it->second > e.trainSeq)
++            return false;
++    }
++    return true;
++}
++
++bool
++Constable::memoryQuiet(const Entry &e, InstSeqNum after, Tick issued) const
++{
++    auto store = lastStoreSeq.find(e.vaddr >> lineBits);
++    if (store != lastStoreSeq.end() && store->second > after)
++        return false;
++    auto snooped = lastSnoopTick.find(e.paddr >> lineBits);
++    return snooped == lastSnoopTick.end() || snooped->second < issued;
++}
++
++void
++Constable::dropRetired()
++{
++    while (!inflight.empty() &&
++           (inflight.front()->isSquashed() || inflight.front()->isCommitted()))
++        inflight.pop_front();
++}
++
++unsigned
++Constable::filterLines(Addr line) const
++{
++    std::unordered_set<Addr> lines;
++    for (const DynInstPtr &inst : inflight)
++        if (inst->constableLqFree && !inst->isSquashed())
++            lines.insert(inst->physEffAddr >> lineBits);
++    return lines.count(line) ? 0 : lines.size();
++}
++
++Constable::Outcome
++Constable::decide(const DynInstPtr &inst, const Srcs &srcs)
++{
++    Entry *e = sld.find(staticKey(inst));
++    if (!e || !e->armed)
++        return Outcome::Unarmed;
++    if (!unchangedByRule(inst, *e)) {
++        unsigned num = inst->numSrcRegs();
++        bool same = identityRule() && num == e->numSrcs;
++        for (unsigned i = 0; same && i < num; ++i)
++            same = identity(srcs[i]) == e->srcIds[i];
++        if (!same)
++            return Outcome::LostRegWrite;
++        return memoryQuiet(*e, e->trainSeq, e->issued) ?
++            Outcome::Identity : Outcome::LostMemory;
++    }
++    return memoryQuiet(*e, e->trainSeq, e->issued) ?
++        Outcome::Rule : Outcome::LostMemory;
++}
++
++bool
++Constable::filterRoom(const DynInstPtr &inst, Outcome outcome)
++{
++    if (!lqFree() || (outcome != Outcome::Rule && outcome != Outcome::Identity))
++        return false;
++    return filterLines(sld.find(staticKey(inst))->paddr >> lineBits) <
++        filterCapacity;
++}
++
++bool
++Constable::lqFreeCandidate(const DynInstPtr &inst, UnifiedRenameMap &map)
++{
++    if (!lqFree() || !candidateLoad(inst))
++        return false;
++    dropRetired();
++    const BaseISA &isa = *inst->tcBase()->getIsaPtr();
++    Srcs srcs{};
++    for (int i = 0; i < inst->numSrcRegs(); ++i)
++        srcs[i] = map.lookup(inst->srcRegIdx(i).flatten(isa));
++    plan.seq = inst->seqNum;
++    plan.outcome = decide(inst, srcs);
++    plan.lqFree = filterRoom(inst, plan.outcome);
++    return plan.lqFree;
++}
++
++void
++Constable::rename(const DynInstPtr &inst)
++{
++    dropRetired();
++    if (candidateLoad(inst)) {
++        ++stats.loads;
++        Outcome outcome;
++        bool lq_free;
++        if (lqFree() && plan.seq == inst->seqNum) {
++            outcome = plan.outcome;
++            lq_free = plan.lqFree;
++        } else {
++            Srcs srcs{};
++            for (int i = 0; i < inst->numSrcRegs(); ++i)
++                srcs[i] = inst->renamedSrcIdx(i);
++            outcome = decide(inst, srcs);
++            lq_free = filterRoom(inst, outcome);
++        }
++        Entry *e = sld.find(staticKey(inst));
++        if (outcome != Outcome::Unarmed)
++            ++stats.armedLookups;
++        switch (outcome) {
++          case Outcome::Unarmed:
++            break;
++          case Outcome::LostRegWrite:
++            ++stats.lostRegWrite;
++            break;
++          case Outcome::LostMemory:
++            ++stats.lostMemory;
++            e->armed = false;
++            break;
++          case Outcome::Rule:
++          case Outcome::Identity:
++            eliminate(inst, *e, outcome == Outcome::Identity, lq_free);
++            break;
++        }
++    }
++    recordWrites(inst);
++}
++
++void
++Constable::eliminate(const DynInstPtr &inst, Entry &e, bool by_identity,
++                     bool lq_free)
++{
++    ++stats.eliminated;
++    if (by_identity)
++        ++stats.eliminatedByIdentity;
++
++    inst->constableElim = true;
++    inst->constableId = e.generation;
++    inst->constableRaw = e.raw;
++    inst->constableSrcs = e.numSrcs;
++    std::copy(e.srcValues.begin(), e.srcValues.end(),
++              inst->constableSrcValues.begin());
++    inst->effAddr = e.vaddr;
++    inst->physEffAddr = e.paddr;
++    inst->effSize = e.size;
++    inst->effAddrValid(true);
++    cpu->setReg(inst->renamedDestIdx(0), e.value, inst->threadNumber);
++
++    if (lq_free) {
++        inst->constableLqFree = true;
++        ++stats.lqFreeEliminated;
++    } else if (lqFree()) {
++        ++stats.filterFull;
++    }
++    inflight.push_back(inst);
++}
++
++void
++Constable::recordWrites(const DynInstPtr &inst)
++{
++    InstSeqNum inputs = 0;
++    bool pure = pureOp(inst);
++    if (pure) {
++        for (int i = 0; i < inst->numSrcRegs(); ++i) {
++            auto it = lastWriteSeq.find(regKey(inst->srcRegIdx(i)));
++            if (it != lastWriteSeq.end())
++                inputs = std::max(inputs, it->second);
++        }
++    }
++    for (int i = 0; i < inst->numDestRegs(); ++i) {
++        const RegId &reg = inst->destRegIdx(i);
++        if (reg.is(InvalidRegClass))
++            continue;
++        bool temp = reg.is(IntRegClass) && reg.index() >= archIntRegs;
++        lastWriteSeq[regKey(reg)] = temp && pure ? inputs : inst->seqNum;
++    }
++
++    if (!identityRule())
++        return;
++
++    uint64_t base;
++    if (inst->constableElim) {
++        base = inst->constableId;
++    } else if (unsigned num; pure) {
++        std::array<uint64_t, maxSrcs> ids;
++        Producer &p = producers.insert(staticKey(inst));
++        bool same = srcIds(inst, num, ids) && p.generation &&
++            num == p.numSrcs &&
++            std::equal(ids.begin(), ids.begin() + num, p.srcIds.begin());
++        if (!same) {
++            p.generation = nextId++;
++            p.numSrcs = std::min(num, maxSrcs);
++            std::copy(ids.begin(), ids.begin() + p.numSrcs, p.srcIds.begin());
++            if (num > maxSrcs)
++                p.generation = 0;
++        }
++        base = p.generation ? p.generation : nextId++;
++    } else {
++        base = nextId++;
++    }
++    for (int i = 0; i < inst->numDestRegs(); ++i) {
++        PhysRegIdPtr dest = inst->renamedDestIdx(i);
++        if (!dest->isAlwaysReady())
++            physIds[dest->flatIndex()] = (base << 3) | (i & 7);
++    }
++}
++
++DynInstPtr
++Constable::storeExecuted(const DynInstPtr &store)
++{
++    Addr first = store->effAddr >> lineBits;
++    Addr last = (store->effAddr + std::max(store->effSize, 1u) - 1) >> lineBits;
++    for (Addr line = first; line <= last; ++line) {
++        InstSeqNum &seq = lastStoreSeq[line];
++        seq = std::max(seq, store->seqNum);
++    }
++
++    if (!lqFree())
++        return nullptr;
++    for (const DynInstPtr &inst : inflight) {
++        if (!inst->constableLqFree || inst->isSquashed() ||
++            inst->seqNum < store->seqNum)
++            continue;
++        Addr line = inst->effAddr >> lineBits;
++        if (line >= first && line <= last) {
++            ++stats.storeConflicts;
++            return inst;
++        }
++    }
++    return nullptr;
++}
++
++void
++Constable::snoop(Addr paddr)
++{
++    Addr line = paddr >> lineBits;
++    lastSnoopTick[line] = curTick();
++    for (const DynInstPtr &inst : inflight) {
++        if (inst->isSquashed() || (inst->physEffAddr >> lineBits) != line ||
++            inst->getFault() != NoFault)
++            continue;
++        ++stats.snoopConflicts;
++        inst->fault = std::make_shared<ReExec>();
++    }
++}
++
++bool
++Constable::commit(const DynInstPtr &inst)
++{
++    if (!inst->constableElim) {
++        train(inst);
++        return true;
++    }
++
++    auto it = std::find(inflight.begin(), inflight.end(), inst);
++    if (it != inflight.end())
++        inflight.erase(it);
++
++    bool ok = true;
++    for (unsigned i = 0; i < inst->constableSrcs; ++i) {
++        if (readReg(inst->renamedSrcIdx(i), inst->threadNumber) !=
++            inst->constableSrcValues[i]) {
++            ++stats.commitSrcMismatch;
++            ok = false;
++            break;
++        }
++    }
++    if (ok) {
++        uint64_t raw = 0;
++        cpu->system->physProxy.readBlob(inst->physEffAddr, &raw,
++                                        inst->effSize);
++        if (raw != inst->constableRaw) {
++            ++stats.commitMemMismatch;
++            ok = false;
++        }
++    }
++    if (!ok) {
++        if (Entry *e = sld.find(staticKey(inst))) {
++            e->armed = false;
++            e->confidence = 0;
++        }
++    }
++    return ok;
++}
++
++void
++Constable::train(const DynInstPtr &inst)
++{
++    if (!candidateLoad(inst) || inst->getFault() != NoFault ||
++        !inst->memData || !inst->effAddrValid() || inst->strictlyOrdered() ||
++        inst->effSize == 0 || inst->effSize > sizeof(uint64_t))
++        return;
++    if (inst->memReqFlags & (Request::LOCKED_RMW | Request::LLSC |
++                             Request::UNCACHEABLE | Request::STRICT_ORDER |
++                             Request::READ_MODIFY_WRITE))
++        return;
++    if ((inst->effAddr >> lineBits) !=
++        ((inst->effAddr + inst->effSize - 1) >> lineBits))
++        return;
++
++    ++stats.trained;
++    uint64_t raw = 0;
++    std::memcpy(&raw, inst->memData, inst->effSize);
++    RegVal value = cpu->getReg(inst->renamedDestIdx(0), inst->threadNumber);
++
++    Entry &e = sld.insert(staticKey(inst));
++    if (e.confidence && e.vaddr == inst->effAddr &&
++        e.paddr == inst->physEffAddr && e.size == inst->effSize &&
++        e.raw == raw && e.value == value) {
++        e.confidence = std::min(e.confidence + 1, threshold);
++    } else {
++        e.vaddr = inst->effAddr;
++        e.paddr = inst->physEffAddr;
++        e.size = inst->effSize;
++        e.raw = raw;
++        e.value = value;
++        e.confidence = 1;
++        e.generation = nextId++;
++    }
++
++    e.trainSeq = inst->seqNum;
++    e.issued = inst->firstIssue;
++    e.numSrcs = inst->numSrcRegs();
++    for (unsigned i = 0; i < e.numSrcs; ++i) {
++        e.srcValues[i] = readReg(inst->renamedSrcIdx(i), inst->threadNumber);
++        e.srcIds[i] = identity(inst->renamedSrcIdx(i));
++    }
++    e.armed = e.confidence >= threshold &&
++        memoryQuiet(e, inst->seqNum, inst->firstIssue);
++}
++
++Constable::Stats::Stats(statistics::Group *parent)
++    : statistics::Group(parent),
++      ADD_STAT(loads, statistics::units::Count::get(),
++               "candidate loads renamed"),
++      ADD_STAT(trained, statistics::units::Count::get(),
++               "committed loads that trained the SLD"),
++      ADD_STAT(armedLookups, statistics::units::Count::get(),
++               "renamed loads that found an armed SLD entry"),
++      ADD_STAT(eliminated, statistics::units::Count::get(),
++               "loads eliminated at rename"),
++      ADD_STAT(eliminatedByIdentity, statistics::units::Count::get(),
++               "eliminated only because the value-identity rule held"),
++      ADD_STAT(lostRegWrite, statistics::units::Count::get(),
++               "armed loads not eliminated: a source register changed"),
++      ADD_STAT(lostMemory, statistics::units::Count::get(),
++               "armed loads not eliminated: the line was written or snooped"),
++      ADD_STAT(lqFreeEliminated, statistics::units::Count::get(),
++               "eliminated loads that took no load-queue entry"),
++      ADD_STAT(filterFull, statistics::units::Count::get(),
++               "eliminated loads that fell back to a load-queue entry"),
++      ADD_STAT(storeConflicts, statistics::units::Count::get(),
++               "LQ-free eliminated loads squashed by an older store"),
++      ADD_STAT(snoopConflicts, statistics::units::Count::get(),
++               "in-flight eliminated loads re-executed after a snoop"),
++      ADD_STAT(commitSrcMismatch, statistics::units::Count::get(),
++               "eliminated loads whose source values differed at commit"),
++      ADD_STAT(commitMemMismatch, statistics::units::Count::get(),
++               "eliminated loads whose memory bytes differed at commit")
++{
++}
++
++} // namespace o3
++} // namespace gem5
+diff --git a/src/cpu/o3/constable.hh b/src/cpu/o3/constable.hh
+new file mode 100644
+index 0000000..e61cf67
+--- /dev/null
++++ b/src/cpu/o3/constable.hh
+@@ -0,0 +1,187 @@
++#ifndef __CPU_O3_CONSTABLE_HH__
++#define __CPU_O3_CONSTABLE_HH__
++
++#include <array>
++#include <cstdint>
++#include <deque>
++#include <list>
++#include <unordered_map>
++
++#include "base/statistics.hh"
++#include "base/types.hh"
++#include "cpu/inst_seq.hh"
++#include "cpu/reg_class.hh"
++#include "cpu/o3/dyn_inst_ptr.hh"
++#include "enums/ConstableMode.hh"
++
++namespace gem5
++{
++
++struct BaseO3CPUParams;
++
++namespace o3
++{
++
++class CPU;
++class UnifiedRenameMap;
++
++/**
++ * Stable load elimination (Constable, Bera et al., ISCA'24) and two
++ * extensions, selected by ConstableMode.
++ *
++ * A load that read the same value from the same address `threshold`
++ * times in a row is armed in the stable load detector (SLD). At rename,
++ * an armed load whose address cannot have changed takes its value from
++ * the SLD and never executes. The address is unchanged when no source
++ * register was written since the training instance (Constable rule) or,
++ * in the Identity modes, when every source register still holds a value
++ * with the same identity: the same static pure micro-op over inputs of
++ * the same identities, or the same eliminated load. Local stores and
++ * snoop invalidations to the line disarm the entry.
++ *
++ * An eliminated load keeps a load-queue entry in Constable and Identity
++ * modes, so store and snoop ordering is checked by the LSQ as for any
++ * executed load. In the LqFree modes it takes no load-queue entry; the
++ * line is registered in a small filter instead, which stores and snoops
++ * probe. If the filter has no room for the line, the load falls back to a
++ * load-queue entry.
++ *
++ * At commit, every eliminated load is checked against the source values
++ * and memory bytes of its training instance. A mismatch squashes it for
++ * re-execution and is counted; it should stay near zero.
++ */
++class Constable : public statistics::Group
++{
++  public:
++    Constable(CPU *cpu, const BaseO3CPUParams &params);
++
++    bool identityRule() const;
++    bool lqFree() const;
++
++    /** At rename, before the LQ check: will this load be eliminated
++     * without an LQ entry? The decision is kept for rename(). */
++    bool lqFreeCandidate(const DynInstPtr &inst, UnifiedRenameMap &map);
++
++    /** At rename, after the registers are renamed, in program order. */
++    void rename(const DynInstPtr &inst);
++
++    /** A store computed its address; returns the oldest younger
++     * eliminated LQ-free load it conflicts with, if any. */
++    DynInstPtr storeExecuted(const DynInstPtr &store);
++
++    void snoop(Addr paddr);
++
++    /** At commit of a load; false if an eliminated load must re-execute. */
++    bool commit(const DynInstPtr &inst);
++
++  private:
++    static constexpr unsigned lineBits = 6;
++    static constexpr unsigned maxSrcs = 4;
++    static constexpr RegIndex archIntRegs = 16;
++
++    struct Entry
++    {
++        uint64_t key = 0;
++        Addr vaddr = 0;
++        Addr paddr = 0;
++        unsigned size = 0;
++        uint64_t raw = 0;
++        RegVal value = 0;
++        unsigned confidence = 0;
++        bool armed = false;
++        InstSeqNum trainSeq = 0;
++        Tick issued = 0;
++        uint64_t generation = 0;
++        unsigned numSrcs = 0;
++        std::array<RegVal, maxSrcs> srcValues{};
++        std::array<uint64_t, maxSrcs> srcIds{};
++    };
++
++    struct Producer
++    {
++        uint64_t key = 0;
++        uint64_t generation = 0;
++        unsigned numSrcs = 0;
++        std::array<uint64_t, maxSrcs> srcIds{};
++    };
++
++    template <class T>
++    struct Lru
++    {
++        size_t capacity;
++        std::list<T> order;
++        std::unordered_map<uint64_t, typename std::list<T>::iterator> index;
++
++        T *find(uint64_t key);
++        T &insert(uint64_t key);
++    };
++
++    enum class Outcome { Unarmed, LostRegWrite, LostMemory, Rule, Identity };
++
++    struct Plan
++    {
++        InstSeqNum seq = 0;
++        Outcome outcome = Outcome::Unarmed;
++        bool lqFree = false;
++    };
++
++    using Srcs = std::array<PhysRegIdPtr, maxSrcs>;
++
++    Outcome decide(const DynInstPtr &inst, const Srcs &srcs);
++    bool filterRoom(const DynInstPtr &inst, Outcome outcome);
++    static uint64_t staticKey(const DynInstPtr &inst);
++    static uint64_t regKey(const RegId &reg);
++    bool candidateLoad(const DynInstPtr &inst) const;
++    bool pureOp(const DynInstPtr &inst) const;
++    uint64_t identity(PhysRegIdPtr reg);
++    RegVal readReg(PhysRegIdPtr reg, ThreadID tid) const;
++    bool srcIds(const DynInstPtr &inst, unsigned &num,
++                std::array<uint64_t, maxSrcs> &ids);
++    bool unchangedByRule(const DynInstPtr &inst, const Entry &e);
++    bool memoryQuiet(const Entry &e, InstSeqNum after, Tick issued) const;
++    void recordWrites(const DynInstPtr &inst);
++    void eliminate(const DynInstPtr &inst, Entry &e, bool by_identity,
++                   bool lq_free);
++    void train(const DynInstPtr &inst);
++    void dropRetired();
++    unsigned filterLines(Addr line) const;
++
++    CPU *cpu;
++    const ConstableMode mode;
++    const unsigned threshold;
++    const unsigned filterCapacity;
++
++    Lru<Entry> sld;
++    Lru<Producer> producers;
++    std::unordered_map<uint64_t, InstSeqNum> lastWriteSeq;
++    std::unordered_map<RegIndex, uint64_t> physIds;
++    std::unordered_map<Addr, InstSeqNum> lastStoreSeq;
++    std::unordered_map<Addr, Tick> lastSnoopTick;
++    std::deque<DynInstPtr> inflight;
++    Plan plan;
++    uint64_t nextId = 1;
++
++    struct Stats : public statistics::Group
++    {
++        Stats(statistics::Group *parent);
++
++        statistics::Scalar loads;
++        statistics::Scalar trained;
++        statistics::Scalar armedLookups;
++        statistics::Scalar eliminated;
++        statistics::Scalar eliminatedByIdentity;
++        statistics::Scalar lostRegWrite;
++        statistics::Scalar lostMemory;
++        statistics::Scalar lqFreeEliminated;
++        statistics::Scalar filterFull;
++        statistics::Scalar storeConflicts;
++        statistics::Scalar snoopConflicts;
++        statistics::Scalar commitSrcMismatch;
++        statistics::Scalar commitMemMismatch;
++    } stats;
++};
++
++} // namespace o3
++} // namespace gem5
++
++#endif // __CPU_O3_CONSTABLE_HH__
+diff --git a/src/cpu/o3/cpu.cc b/src/cpu/o3/cpu.cc
+index ad539e7..eb73396 100644
+--- a/src/cpu/o3/cpu.cc
++++ b/src/cpu/o3/cpu.cc
+@@ -118,6 +118,9 @@ CPU::CPU(const BaseO3CPUParams &params)
+     fatal_if(FullSystem && params.numThreads > 1,
+             "SMT is not supported in O3 in full system mode currently.");
+ 
++    if (params.constableMode != ConstableMode::Off)
++        constable = std::make_unique<Constable>(this, params);
++
+     fatal_if(!FullSystem && params.numThreads < params.workload.size(),
+             "More workload items (%d) than threads (%d) on CPU %s.",
+             params.workload.size(), params.numThreads, name());
+diff --git a/src/cpu/o3/cpu.hh b/src/cpu/o3/cpu.hh
+index faa31d6..dc233d8 100644
+--- a/src/cpu/o3/cpu.hh
++++ b/src/cpu/o3/cpu.hh
+@@ -46,6 +46,7 @@
+ 
+ #include <iostream>
+ #include <list>
++#include <memory>
+ #include <queue>
+ #include <set>
+ #include <vector>
+@@ -57,6 +58,7 @@
+ #include "cpu/o3/bac.hh"
+ #include "cpu/o3/comm.hh"
+ #include "cpu/o3/commit.hh"
++#include "cpu/o3/constable.hh"
+ #include "cpu/o3/decode.hh"
+ #include "cpu/o3/dyn_inst_ptr.hh"
+ #include "cpu/o3/fetch.hh"
+@@ -463,6 +465,9 @@ class CPU : public BaseCPU
+     std::vector<BaseISA *> isa;
+ 
+   public:
++    /** Stable load elimination; null when constableMode is Off. */
++    std::unique_ptr<Constable> constable;
++
+     /** Enum to give each stage a specific index, so when calling
+      *  activateStage() or deactivateStage(), they can specify which stage
+      *  is being activated/deactivated.
+diff --git a/src/cpu/o3/dyn_inst.hh b/src/cpu/o3/dyn_inst.hh
+index f0c14fb..78e4b4e 100644
+--- a/src/cpu/o3/dyn_inst.hh
++++ b/src/cpu/o3/dyn_inst.hh
+@@ -342,6 +342,15 @@ class DynInst : public ExecContext, public RefCounted
+     /** The memory request flags (from translation). */
+     unsigned memReqFlags = 0;
+ 
++    /** Stable load elimination (Constable). */
++    bool constableElim = false;
++    bool constableLqFree = false;
++    bool constableChecked = false;
++    uint64_t constableId = 0;
++    uint64_t constableRaw = 0;
++    unsigned constableSrcs = 0;
++    std::array<RegVal, 4> constableSrcValues{};
++
+     /** The size of the request */
+     unsigned effSize;
+ 
+diff --git a/src/cpu/o3/iew.cc b/src/cpu/o3/iew.cc
+index d5be814..aafd51b 100644
+--- a/src/cpu/o3/iew.cc
++++ b/src/cpu/o3/iew.cc
+@@ -453,7 +453,7 @@ IEW::squash(ThreadID tid)
+             fromCommit->commitInfo[tid].doneSeqNum, tid);
+ 
+     while (!skidBuffer[tid].empty()) {
+-        if (skidBuffer[tid].front()->isLoad()) {
++        if (skidBuffer[tid].front()->isLoad() && !skidBuffer[tid].front()->constableLqFree) {
+             toRename->iewInfo[tid].dispatchedToLQ++;
+         }
+         if (skidBuffer[tid].front()->isStore() ||
+@@ -797,7 +797,7 @@ IEW::emptyRenameInsts(ThreadID tid)
+ 
+     while (!insts[tid].empty()) {
+ 
+-        if (insts[tid].front()->isLoad()) {
++        if (insts[tid].front()->isLoad() && !insts[tid].front()->constableLqFree) {
+             toRename->iewInfo[tid].dispatchedToLQ++;
+         }
+         if (insts[tid].front()->isStore() ||
+@@ -926,7 +926,7 @@ IEW::dispatchInsts(ThreadID tid)
+             insts_to_dispatch.pop();
+ 
+             //Tell Rename That An Instruction has been processed
+-            if (inst->isLoad()) {
++            if (inst->isLoad() && !inst->constableLqFree) {
+                 toRename->iewInfo[tid].dispatchedToLQ++;
+             }
+             if (inst->isStore() || inst->isAtomic()) {
+@@ -939,7 +939,7 @@ IEW::dispatchInsts(ThreadID tid)
+         }
+ 
+         // Check for full conditions.
+-        if (instQueue.isFull(inst)) {
++        if (!inst->constableElim && instQueue.isFull(inst)) {
+             DPRINTF(IEW, "[tid:%i] Issue: IQ has become full.\n", tid);
+ 
+             // Call function to start blocking.
+@@ -956,7 +956,8 @@ IEW::dispatchInsts(ThreadID tid)
+ 
+         // Check LSQ if inst is LD/ST
+         if ((inst->isAtomic() && ldstQueue.sqFull(tid)) ||
+-            (inst->isLoad() && ldstQueue.lqFull(tid)) ||
++            (inst->isLoad() && !inst->constableLqFree &&
++             ldstQueue.lqFull(tid)) ||
+             (inst->isStore() && ldstQueue.sqFull(tid))) {
+             DPRINTF(IEW, "[tid:%i] Issue: %s has become full.\n",tid,
+                     inst->isLoad() ? "LQ" : "SQ");
+@@ -1012,13 +1013,22 @@ IEW::dispatchInsts(ThreadID tid)
+ 
+             // Reserve a spot in the load store queue for this
+             // memory access.
+-            ldstQueue.insertLoad(inst);
++            if (!inst->constableLqFree) {
++                ldstQueue.insertLoad(inst);
++                toRename->iewInfo[tid].dispatchedToLQ++;
++            }
+ 
+             ++iewStats.dispLoadInsts;
+ 
+-            add_to_iq = true;
+-
+-            toRename->iewInfo[tid].dispatchedToLQ++;
++            if (inst->constableElim) {
++                inst->setIssued();
++                inst->setExecuted();
++                inst->setCanCommit();
++                instQueue.markReadyAtDispatch(inst);
++                add_to_iq = false;
++            } else {
++                add_to_iq = true;
++            }
+         } else if (inst->isStore()) {
+             DPRINTF(IEW, "[tid:%i] Issue: Memory instruction "
+                     "encountered, adding to LSQ.\n", tid);
+diff --git a/src/cpu/o3/inst_queue.cc b/src/cpu/o3/inst_queue.cc
+index dd26eca..2cb760e 100644
+--- a/src/cpu/o3/inst_queue.cc
++++ b/src/cpu/o3/inst_queue.cc
+@@ -1070,6 +1070,16 @@ InstructionQueue::commit(const InstSeqNum &inst, ThreadID tid)
+     }
+ }
+ 
++void
++InstructionQueue::markReadyAtDispatch(const DynInstPtr &inst)
++{
++    for (int i = 0; i < inst->numDestRegs(); i++) {
++        PhysRegIdPtr dest_reg = inst->renamedDestIdx(i);
++        if (!dest_reg->isAlwaysReady())
++            regScoreboard[dest_reg->flatIndex()] = true;
++    }
++}
++
+ int
+ InstructionQueue::wakeDependents(const DynInstPtr &completed_inst)
+ {
+diff --git a/src/cpu/o3/inst_queue.hh b/src/cpu/o3/inst_queue.hh
+index 844521c..0bd604d 100644
+--- a/src/cpu/o3/inst_queue.hh
++++ b/src/cpu/o3/inst_queue.hh
+@@ -328,6 +328,10 @@ class InstructionQueue
+      */
+     void commit(const InstSeqNum &inst, ThreadID tid = 0);
+ 
++    /** Marks the destinations of an instruction completed at dispatch
++     *  (an eliminated load) as ready, without waking anything. */
++    void markReadyAtDispatch(const DynInstPtr &inst);
++
+     /** Wakes all dependents of a completed instruction. */
+     int wakeDependents(const DynInstPtr &completed_inst);
+ 
+diff --git a/src/cpu/o3/lsq_unit.cc b/src/cpu/o3/lsq_unit.cc
+index 67ae692..608d0fa 100644
+--- a/src/cpu/o3/lsq_unit.cc
++++ b/src/cpu/o3/lsq_unit.cc
+@@ -455,6 +455,9 @@ LSQUnit::checkSnoop(PacketPtr pkt)
+         cpu->thread[x]->noSquashFromTC = no_squash;
+     }
+ 
++    if (cpu->constable)
++        cpu->constable->snoop(pkt->getAddr());
++
+     if (loadQueue.empty())
+         return;
+ 
+@@ -732,8 +735,23 @@ LSQUnit::executeStore(const DynInstPtr &store_inst)
+         ++storesToWB;
+     }
+ 
+-    return checkViolations(loadIt, store_inst);
++    Fault fault = checkViolations(loadIt, store_inst);
++
++    if (cpu->constable) {
++        DynInstPtr violator = cpu->constable->storeExecuted(store_inst);
++        if (violator && (!memDepViolator ||
++                         violator->seqNum < memDepViolator->seqNum)) {
++            memDepViolator = violator;
++            if (fault == NoFault) {
++                ++stats.memOrderViolation;
++                fault = std::make_shared<GenericISA::M5PanicFault>(
++                    "Eliminated load [sn:%lli] conflicts with store "
++                    "[sn:%lli]\n", violator->seqNum, store_inst->seqNum);
++            }
++        }
++    }
+ 
++    return fault;
+ }
+ 
+ void
+diff --git a/src/cpu/o3/rename.cc b/src/cpu/o3/rename.cc
+index f783e0b..283ddf7 100644
+--- a/src/cpu/o3/rename.cc
++++ b/src/cpu/o3/rename.cc
+@@ -634,7 +634,9 @@ Rename::renameInsts(ThreadID tid)
+         //For store instruction, check SQ size and take into account the
+         //inflight stores
+ 
+-        if (inst->isLoad()) {
++        if (inst->isLoad() &&
++            !(cpu->constable &&
++              cpu->constable->lqFreeCandidate(inst, *renameMap[tid]))) {
+             if (calcFreeLQEntries(tid) <= 0) {
+                 DPRINTF(Rename, "[tid:%i] Cannot rename due to no free LQ\n",
+                         tid);
+@@ -745,9 +747,15 @@ Rename::renameInsts(ThreadID tid)
+ 
+         renameDestRegs(inst, inst->threadNumber);
+ 
++        if (cpu->constable) {
++            cpu->constable->rename(inst);
++            if (inst->constableElim)
++                scoreboard->setReg(inst->renamedDestIdx(0));
++        }
++
+         if (inst->isAtomic() || inst->isStore()) {
+             storesInProgress[tid]++;
+-        } else if (inst->isLoad()) {
++        } else if (inst->isLoad() && !inst->constableLqFree) {
+             loadsInProgress[tid]++;
+         }
+ 

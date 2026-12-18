@@ -52,6 +52,13 @@ def parse_l1(text: str) -> dict[str, Block]:
     }
 
 
+def parse_global_predictor(text: str) -> dict[str, float]:
+    if not is_complete(text):
+        raise McPATOutputError(f"McPAT did not produce results:\n{text[-500:]}")
+    core = next(units for title, units in _sections(text) if title == "Core")
+    return core["Global Predictor"]
+
+
 def l1_host(name: str) -> str:
     core, short = name.rsplit("_", 1)
     return f"{core}_{L1_HOSTS[short]}"

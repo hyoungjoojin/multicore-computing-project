@@ -8,10 +8,11 @@ from pathlib import Path
 from core.config import Config, Run
 from core.types import UNCORE, Block, Performance
 from gem5 import build
+from gem5.result import Gem5Result
 from gem5.simulation import simulate
 from hotspot import electrothermal
 from hotspot.hotspot import HotSpot
-from mcpat.model import McPATPowerModel
+from mcpat.model import ConstablePowerModel, McPATPowerModel
 
 log = logging.getLogger(__name__)
 
@@ -41,13 +42,7 @@ def run_all(config: Config) -> list[str]:
 def run_one(config: Config, run: Run) -> dict:
     run_dir = config.run_dir(run)
     sim = simulate(config, run)
-    power_model = McPATPowerModel(
-        binary=config.third_party / "mcpat" / "mcpat",
-        template=config.path(config.mcpat["xml_template"]),
-        sim=sim,
-        tech_nm=config.mcpat["technology_nm"],
-        workdir=run_dir / "mcpat",
-    )
+    power_model = _power_model(config, run, sim)
     thermal_model = HotSpot(
         binary=config.third_party / "hotspot" / "hotspot",
         config=config.path(config.hotspot["package_config"]),
@@ -60,6 +55,19 @@ def run_one(config: Config, run: Run) -> dict:
     result = _summarize(run, sim.performance, solution, power_model.l1_caches(solution.temps_c), thermal_model)
     result_path(config, run).write_text(json.dumps(result, indent=2))
     return result
+
+
+def _power_model(config: Config, run: Run, sim: Gem5Result) -> McPATPowerModel | ConstablePowerModel:
+    model = McPATPowerModel(
+        binary=config.third_party / "mcpat" / "mcpat",
+        template=config.path(config.mcpat["xml_template"]),
+        sim=sim,
+        tech_nm=config.mcpat["technology_nm"],
+        workdir=config.run_dir(run) / "mcpat",
+    )
+    if ConstablePowerModel.applies(sim):
+        return ConstablePowerModel(model, sim, config.third_party / "mcpat-arrays")
+    return model
 
 
 def result_path(config: Config, run: Run) -> Path:
@@ -82,6 +90,7 @@ def _summarize(
         "workload": run.workload,
         "cores": run.cores,
         "width": run.width,
+        "sample": run.sample,
         **asdict(performance),
         "power_total_w": total_w,
         "power_dynamic_w": total_w - leakage_w,
